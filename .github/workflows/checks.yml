@@ -1,0 +1,66 @@
+name: Check Terraform templates
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  local:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.11.4
+          terraform_wrapper: false
+      - run: python -m unittest discover -s tests -v
+      - run: terraform fmt -check -recursive
+      - name: Initialize local module
+        id: init
+        run: terraform -chdir=examples/local init -input=false
+      - run: terraform -chdir=examples/local validate
+      - run: terraform -chdir=examples/local test
+      - run: terraform -chdir=modules/docker-stack init -input=false -backend=false
+      - run: terraform -chdir=modules/docker-stack test
+      - run: bash scripts/build-images.sh
+      - run: terraform -chdir=examples/local apply -auto-approve -input=false
+      - run: bash scripts/smoke.sh
+      - name: Stop/start the lab API
+        run: |
+          before=$(curl -fsS http://127.0.0.1:8080/ | python -c 'import json,sys; print(json.load(sys.stdin)["count"])')
+          docker stop tf-lab-api
+          if curl -fsS --max-time 8 http://127.0.0.1:8080/health; then
+            echo "Health endpoint unexpectedly succeeded while API stopped" >&2
+            exit 1
+          fi
+          docker start tf-lab-api
+          after=$(curl -fsS --retry 8 --retry-all-errors --retry-delay 1 http://127.0.0.1:8080/ | python -c 'import json,sys; print(json.load(sys.stdin)["count"])')
+          test "$before" -eq "$after"
+          bash scripts/smoke.sh
+      - name: Remove local lab
+        if: always() && steps.init.outcome == 'success'
+        run: terraform -chdir=examples/local destroy -auto-approve -input=false
+
+  aws-mock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.11.4
+          terraform_wrapper: false
+      - run: terraform -chdir=examples/aws init -input=false -backend=false
+      - run: terraform -chdir=examples/aws validate
+      - run: terraform -chdir=modules/aws-stack init -input=false -backend=false
+      - run: terraform -chdir=modules/aws-stack validate
+      - name: Mock AWS provider only
+        run: terraform -chdir=modules/aws-stack test
